@@ -1,0 +1,117 @@
+#  PERFIL AMBIENTAL POR ARCHIVO
+
+
+import csv
+import glob
+import os
+
+CARPETA = "/home/angeltx/Desktop/ESTACION_METEOROLOGICA/datos"
+
+# Cadencia nominal del lazo, en segundos. Se emplea para integrar
+# la irradiancia. Ajustar si el ciclo medio medido cambia.
+CICLO_S = 6.76
+
+VARIABLES = [
+    ("Rad_Solar_Wm2",   "Irrad. solar W/m2"),
+    ("Luminosidad_Lux", "Iluminancia lux"),
+    ("Vel_Viento_ms",   "Viento m/s"),
+    ("Temp_C",          "Temp. C"),
+    ("Humedad_pct",     "Humedad %"),
+    ("PM2_5",           "PM2.5 ug/m3"),
+    ("Ruido_dB",        "Ruido dB"),
+    ("Presion_hPa",     "Presion hPa"),
+    ("UV_Wm2",          "UV W/m2"),
+    ("PM1_0",           "PM1.0 ug/m3"),
+    ("PM10",            "PM10 ug/m3"),
+]
+
+
+def num(v):
+    """Convierte a float admitiendo coma decimal; None si no es numero."""
+    if v is None:
+        return None
+    v = v.strip().replace(",", ".")
+    if v == "" or v.lower() in ("nan", "#n/a", "n/a"):
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def resumen(vals):
+    if not vals:
+        return "        sin datos"
+    vals = sorted(vals)
+    n = len(vals)
+    return (f"{vals[0]:>9.1f}{sum(vals)/n:>10.1f}{vals[n//2]:>10.1f}{vals[-1]:>10.1f}")
+
+
+def main():
+    archivos = sorted(glob.glob(os.path.join(CARPETA, "datos_*.csv")))
+    if not archivos:
+        print(f"No se encontraron archivos en {CARPETA}")
+        return
+
+    for ruta in archivos:
+        nombre = os.path.basename(ruta)
+        datos = {c: [] for c, _ in VARIABLES}
+        lluvia = []
+        dir_eval = 0
+        dir_novalida = 0
+        n = 0
+
+        with open(ruta, newline="", encoding="utf-8-sig", errors="replace") as f:
+            for fila in csv.DictReader(f):
+                n += 1
+                for c, _ in VARIABLES:
+                    x = num(fila.get(c))
+                    if x is not None:
+                        datos[c].append(x)
+                x = num(fila.get("Lluvia_mm"))
+                if x is not None:
+                    lluvia.append(x)
+                dv = (fila.get("Dir_Valida") or "").strip()
+                if dv in ("0", "1"):
+                    dir_eval += 1
+                    if dv == "0":
+                        dir_novalida += 1
+
+        print("=" * 72)
+        print(f"{nombre}   ({n:,} ciclos)")
+        print("=" * 72)
+        print(f"{'Variable':<22}{'min':>9}{'media':>10}{'mediana':>10}{'max':>10}")
+        for c, etiqueta in VARIABLES:
+            print(f"{etiqueta:<22}{resumen(datos[c])}")
+
+        # --- lluvia: el sensor es acumulador no volatil ---
+        if lluvia:
+            print(f"{'Lluvia acum. mm':<22}{lluvia[0]:>9.1f}"
+                  f"{'':>10}{'':>10}{lluvia[-1]:>10.1f}"
+                  f"   (delta = {lluvia[-1]-lluvia[0]:.1f} mm)")
+
+        # --- bandera de direccion ---
+        if dir_eval:
+            print(f"\nDireccion no valida : {dir_novalida:,} de {dir_eval:,} "
+                  f"({100*dir_novalida/dir_eval:.1f} %)")
+
+        # --- integracion de la irradiancia ---
+        rad = datos["Rad_Solar_Wm2"]
+        if rad:
+            wh_m2 = sum(rad) * CICLO_S / 3600.0
+            print(f"Energia solar integrada : {wh_m2:,.0f} Wh/m2 "
+                  f"= {wh_m2/1000:.2f} horas solares pico equivalentes")
+            print(f"   (sobre {len(rad):,} lecturas validas, cadencia nominal {CICLO_S} s)")
+
+        # --- indicio de interior ---
+        media_rad = sum(rad)/len(rad) if rad else 0
+        vie = datos["Vel_Viento_ms"]
+        media_vie = sum(vie)/len(vie) if vie else 0
+        if media_rad < 20 and media_vie < 0.1:
+            print("\n   >>> PERFIL COMPATIBLE CON RECINTO INTERIOR")
+            print("       (irradiancia y viento practicamente nulos)")
+        print()
+
+
+if __name__ == "__main__":
+    main()
