@@ -1,0 +1,185 @@
+#  SESIONES DE OPERACION Y UBICACION DE LOS FALLOS
+#  Complementa a desempeno_red.py. 
+
+import csv
+import glob
+import os
+from datetime import datetime, timedelta
+
+CARPETA = "/home/angeltx/Desktop/ESTACION_METEOROLOGICA/datos"
+
+COLUMNAS_SENSOR = [
+    "Dir_Viento_Grados", "Vel_Viento_ms", "Ruido_dB",
+    "Temp_C", "Humedad_pct", "Presion_hPa",
+    "PM1_0", "PM2_5", "PM10",
+    "UV_Wm2", "Lluvia_mm", "Rad_Solar_Wm2", "Luminosidad_Lux",
+]
+
+CORTE_SESION = timedelta(minutes=5)
+MAX_FALLOS_LISTADOS = 40
+
+FORMATOS = [
+    ("%Y-%m-%d %H:%M:%S", True),
+    ("%Y-%m-%d %H:%M",    False),
+    ("%d/%m/%Y %H:%M:%S", True),
+    ("%d/%m/%Y %H:%M",    False),
+    ("%m/%d/%Y %H:%M:%S", True),
+    ("%m/%d/%Y %H:%M",    False),
+    ("%Y/%m/%d %H:%M:%S", True),
+    ("%Y/%m/%d %H:%M",    False),
+    ("%d-%m-%Y %H:%M:%S", True),
+    ("%d-%m-%Y %H:%M",    False),
+]
+
+
+def parsear_fecha(txt):
+    if not txt:
+        return None, False
+    txt = txt.strip()
+    for fmt, seg in FORMATOS:
+        try:
+            return datetime.strptime(txt, fmt), seg
+        except ValueError:
+            continue
+    return None, False
+
+
+def es_fallo(v):
+    if v is None:
+        return True
+    v = v.strip()
+    return v == "" or v.lower() in ("nan", "#n/a", "n/a")
+
+
+def main():
+    archivos = sorted(glob.glob(os.path.join(CARPETA, "datos_*.csv")))
+    if not archivos:
+        print(f"No se encontraron archivos en {CARPETA}")
+        return
+
+    filas = []          # (ts, tiene_seg, archivo, n_fallos, cuales)
+    por_dia = {}        # archivo -> [ts, ...]
+    res_dia = {}        # archivo -> bool tiene_segundos
+    sin_fecha = 0
+
+    for ruta in archivos:
+        dia = os.path.basename(ruta)
+        with open(ruta, newline="", encoding="utf-8-sig", errors="replace") as f:
+            for fila in csv.DictReader(f):
+                ts, seg = parsear_fecha(fila.get("Fecha_Hora"))
+                if ts is None:
+                    sin_fecha += 1
+                    continue
+                fallidos = [c for c in COLUMNAS_SENSOR if es_fallo(fila.get(c))]
+                filas.append((ts, seg, dia, len(fallidos), fallidos))
+                por_dia.setdefault(dia, []).append(ts)
+                res_dia.setdefault(dia, seg)
+
+    if not filas:
+        print("No hay filas con marca de tiempo interpretable.")
+        return
+
+    filas.sort(key=lambda x: x[0])
+    marcas = [f[0] for f in filas]
+
+    # RESUMEN POR DIA 
+    print("=" * 76)
+    print("RESUMEN POR DIA")
+    print("=" * 76)
+    print(f"{'Archivo':<26}{'Filas':>9}{'Primera':>10}{'Ultima':>9}{'Horas':>8}{'Resol.':>10}")
+    for dia in sorted(por_dia):
+        ts = sorted(por_dia[dia])
+        horas = (ts[-1] - ts[0]).total_seconds() / 3600
+        res = "segundo" if res_dia[dia] else "MINUTO"
+        primera = ts[0].strftime("%H:%M")
+        ultima = ts[-1].strftime("%H:%M")
+        print(f"{dia:<26}{len(ts):>9,}{primera:>10}{ultima:>9}{horas:>8.2f}{res:>10}")
+    if sin_fecha:
+        print(f"\n  AVISO: {sin_fecha:,} fila(s) sin fecha interpretable, excluidas.")
+
+    # ---------- SESIONES ----------
+    sesiones = []
+    inicio = marcas[0]
+    anterior = marcas[0]
+    n = 1
+    for ts in marcas[1:]:
+        if ts - anterior > CORTE_SESION:
+            sesiones.append((inicio, anterior, n))
+            inicio = ts
+            n = 0
+        anterior = ts
+        n += 1
+    sesiones.append((inicio, anterior, n))
+
+    print()
+    print("=" * 76)
+    print(f"SESIONES DE OPERACION  (hueco > {CORTE_SESION.seconds//60} min = nueva sesion)")
+    print("=" * 76)
+    print(f"{'#':>3}  {'Inicio':<21}{'Fin':<21}{'Horas':>7}{'Filas':>9}")
+    acum = 0.0
+    for i, (a, b, c) in enumerate(sesiones, 1):
+        h = (b - a).total_seconds() / 3600
+        acum += h
+        print(f"{i:>3}  {a:%Y-%m-%d %H:%M:%S}  {b:%Y-%m-%d %H:%M:%S}  {h:>6.2f} {c:>9,}")
+
+    print("-" * 76)
+    print(f"Sesiones                      : {len(sesiones)}")
+    print(f"Horas efectivas acumuladas    : {acum:.2f} h")
+    print(f"Dias calendario abarcados     : "
+          f"{(marcas[-1].date() - marcas[0].date()).days + 1} "
+          f"(del {marcas[0]:%Y-%m-%d} al {marcas[-1]:%Y-%m-%d})")
+    mas_larga = max(sesiones, key=lambda s: (s[1] - s[0]).total_seconds())
+    print(f"Sesion continua mas larga     : "
+          f"{(mas_larga[1]-mas_larga[0]).total_seconds()/3600:.2f} h  "
+          f"({mas_larga[0]:%Y-%m-%d %H:%M} -> {mas_larga[1]:%Y-%m-%d %H:%M})")
+
+    # CICLO: solo resolucion de segundo
+    difs = []
+    for (ta, sa, da, _, _), (tb, sb, db, _, _) in zip(filas, filas[1:]):
+        if sa and sb and da == db:
+            d = (tb - ta).total_seconds()
+            if 0 < d <= CORTE_SESION.total_seconds():
+                difs.append(d)
+    if difs:
+        difs.sort()
+        m = len(difs)
+        print(f"Ciclo medio (resol. plena)    : {sum(difs)/m:.2f} s"
+              f"   sobre {m:,} intervalos")
+        print(f"Ciclo min / mediana / max     : "
+              f"{difs[0]:.1f} / {difs[m//2]:.1f} / {difs[-1]:.1f} s")
+    else:
+        print("Ciclo medio                   : no calculable")
+
+    # FALLOS
+    con_fallo = [f for f in filas if f[3] > 0]
+    print()
+    print("=" * 76)
+    print("CICLOS CON FALLOS")
+    print("=" * 76)
+    print(f"Ciclos con al menos un fallo  : {len(con_fallo):,} de {len(filas):,}")
+
+    # agrupacion por tamano del evento
+    por_tam = {}
+    for _, _, _, nf, _ in con_fallo:
+        por_tam[nf] = por_tam.get(nf, 0) + 1
+    print("\nTamano del evento (variables fallidas en el mismo ciclo):")
+    for nf in sorted(por_tam):
+        etiqueta = "  <-- fallo general del bus" if nf == len(COLUMNAS_SENSOR) else ""
+        print(f"   {nf:>2} variable(s) : {por_tam[nf]:>6,} ciclos{etiqueta}")
+
+    # primeros ciclos de sesion
+    arranques = {s[0] for s in sesiones}
+    en_arranque = sum(1 for ts, _, _, nf, _ in con_fallo if ts in arranques)
+    print(f"\nFallos en el primer ciclo de una sesion : {en_arranque} de {len(sesiones)} sesiones")
+
+    print(f"\nPrimeros {MAX_FALLOS_LISTADOS} ciclos con fallo:")
+    for ts, _, dia, nf, cuales in con_fallo[:MAX_FALLOS_LISTADOS]:
+        ses = next(i for i, s in enumerate(sesiones, 1) if s[0] <= ts <= s[1])
+        print(f"{ts:%Y-%m-%d %H:%M:%S}  sesion {ses}  {nf} var  -> {', '.join(cuales)}")
+    if len(con_fallo) > MAX_FALLOS_LISTADOS:
+        print(f"... y {len(con_fallo)-MAX_FALLOS_LISTADOS:,} mas (no se listan).")
+    print("=" * 76)
+
+
+if __name__ == "__main__":
+    main()
