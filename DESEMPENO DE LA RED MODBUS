@@ -1,0 +1,233 @@
+#  DESEMPENO DE LA RED MODBUS #
+
+import csv
+import glob
+import os
+from datetime import datetime
+
+CARPETA = "/home/angeltx/Desktop/ESTACION_METEOROLOGICA/datos"
+
+COLUMNAS_SENSOR = [
+    "Dir_Viento_Grados", "Vel_Viento_ms", "Ruido_dB",
+    "Temp_C", "Humedad_pct", "Presion_hPa",
+    "PM1_0", "PM2_5", "PM10",
+    "UV_Wm2", "Lluvia_mm", "Rad_Solar_Wm2", "Luminosidad_Lux",
+]
+
+SENSORES = {
+    "ID 1 - Direccion de viento":  ["Dir_Viento_Grados"],
+    "ID 2 - Velocidad de viento":  ["Vel_Viento_ms"],
+    "ID 3 - Ruido":                ["Ruido_dB"],
+    "ID 4 - Clima (T/H/P)":        ["Temp_C", "Humedad_pct", "Presion_hPa"],
+    "ID 5 - Material particulado": ["PM1_0", "PM2_5", "PM10"],
+    "ID 6 - UV":                   ["UV_Wm2"],
+    "ID 7 - Pluviometro":          ["Lluvia_mm"],
+    "ID 8 - Radiacion solar":      ["Rad_Solar_Wm2"],
+    "ID 9 - Luminosidad":          ["Luminosidad_Lux"],
+}
+
+DESBORDE = 3276.7   # codigo 0x7FFF en el registro de 16 bits con signo
+
+# (formato, tiene_segundos)
+FORMATOS = [
+    ("%Y-%m-%d %H:%M:%S", True),
+    ("%Y-%m-%d %H:%M",    False),
+    ("%d/%m/%Y %H:%M:%S", True),
+    ("%d/%m/%Y %H:%M",    False),
+    ("%m/%d/%Y %H:%M:%S", True),
+    ("%m/%d/%Y %H:%M",    False),
+    ("%Y/%m/%d %H:%M:%S", True),
+    ("%Y/%m/%d %H:%M",    False),
+    ("%d-%m-%Y %H:%M:%S", True),
+    ("%d-%m-%Y %H:%M",    False),
+]
+
+
+def parsear_fecha(txt):
+    """Devuelve (datetime, tiene_segundos, formato) o (None, False, None)."""
+    if not txt:
+        return None, False, None
+    txt = txt.strip()
+    for fmt, seg in FORMATOS:
+        try:
+            return datetime.strptime(txt, fmt), seg, fmt
+        except ValueError:
+            continue
+    return None, False, None
+
+
+def es_fallo(valor):
+    """Una celda cuenta como fallo si quedo vacia o con el literal NaN."""
+    if valor is None:
+        return True
+    v = valor.strip()
+    return v == "" or v.lower() in ("nan", "#n/a", "n/a")
+
+
+def main():
+    archivos = sorted(glob.glob(os.path.join(CARPETA, "datos_*.csv")))
+    if not archivos:
+        print(f"No se encontraron archivos en {CARPETA}")
+        return
+
+    total_filas = 0
+    fallos_col = {c: 0 for c in COLUMNAS_SENSOR}
+    filas_con_fallo = 0
+    desbordes = 0
+    dir_no_valida = 0
+    dir_evaluada = 0
+    anomalia_bandera = 0        # Dir_Valida vale 0/1 pese a que fallo ID1 o ID2
+    sin_fecha = 0
+
+    info_archivos = []          # (nombre, filas, formato, tiene_seg, parseadas)
+    marcas_todas = []           # datetime de todas las filas con fecha valida
+    series_seg = []             # listas de datetime por archivo de resolucion plena
+
+    for ruta in archivos:
+        nombre = os.path.basename(ruta)
+        n_filas = 0
+        n_par = 0
+        fmt_arch = None
+        seg_arch = None
+        marcas_arch = []
+
+        with open(ruta, newline="", encoding="utf-8-sig", errors="replace") as f:
+            for fila in csv.DictReader(f):
+                n_filas += 1
+                total_filas += 1
+
+                # --- fallos por columna ---
+                hubo_fallo = False
+                fallidas = set()
+                for c in COLUMNAS_SENSOR:
+                    if es_fallo(fila.get(c)):
+                        fallos_col[c] += 1
+                        fallidas.add(c)
+                        hubo_fallo = True
+                if hubo_fallo:
+                    filas_con_fallo += 1
+
+                # --- desborde del sensor de ruido ---
+                try:
+                    if abs(float(str(fila.get("Ruido_dB", "nan")).replace(",", ".")) - DESBORDE) < 0.05:
+                        desbordes += 1
+                except (TypeError, ValueError):
+                    pass
+
+                # --- bandera de validez de la direccion ---
+                dv = (fila.get("Dir_Valida") or "").strip()
+                if dv in ("0", "1"):
+                    dir_evaluada += 1
+                    if dv == "0":
+                        dir_no_valida += 1
+                    if "Dir_Viento_Grados" in fallidas or "Vel_Viento_ms" in fallidas:
+                        anomalia_bandera += 1
+
+                # --- marca de tiempo ---
+                ts, seg, fmt = parsear_fecha(fila.get("Fecha_Hora"))
+                if ts is None:
+                    sin_fecha += 1
+                    continue
+                n_par += 1
+                if fmt_arch is None:
+                    fmt_arch, seg_arch = fmt, seg
+                marcas_arch.append(ts)
+                marcas_todas.append(ts)
+
+        info_archivos.append((nombre, n_filas, fmt_arch, seg_arch, n_par))
+        if seg_arch and len(marcas_arch) >= 2:
+            series_seg.append(sorted(marcas_arch))
+
+    if total_filas == 0:
+        print("Los archivos estan vacios.")
+        return
+
+    total_lecturas = total_filas * len(COLUMNAS_SENSOR)
+    total_fallos = sum(fallos_col.values())
+
+    print("=" * 74)
+    print("DESEMPENO DE LA RED MODBUS RTU")
+    print("=" * 74)
+    print(f"{'Archivo':<26}{'Filas':>9}{'Con fecha':>11}{'Resolucion':>13}")
+    for nombre, n, fmt, seg, npar in info_archivos:
+        if fmt is None:
+            res = "SIN FECHA"
+        else:
+            res = "segundo" if seg else "MINUTO"
+        print(f"{nombre:<26}{n:>9,}{npar:>11,}{res:>13}")
+    n_min = sum(1 for _, _, f, s, _ in info_archivos if f and not s)
+    if n_min:
+        print(f"\n  AVISO: {n_min} archivo(s) con resolucion de minuto. Sus filas")
+        print("  cuentan para los conteos y las tasas de fallo, pero quedan")
+        print("  excluidos del calculo del tiempo de ciclo.")
+    if sin_fecha:
+        print(f"  AVISO: {sin_fecha:,} fila(s) sin fecha interpretable.")
+
+    print("-" * 74)
+    print(f"Ciclos de adquisicion   : {total_filas:,}")
+    if marcas_todas:
+        marcas_todas.sort()
+        span = (marcas_todas[-1] - marcas_todas[0]).total_seconds()
+        print(f"Inicio                  : {marcas_todas[0]}")
+        print(f"Fin                     : {marcas_todas[-1]}")
+        print(f"Lapso calendario        : {span/3600:.1f} horas ({span/86400:.2f} dias)")
+
+    # --- tiempo de ciclo: solo archivos con resolucion de segundo ---
+    difs = []
+    for serie in series_seg:
+        for a, b in zip(serie, serie[1:]):
+            d = (b - a).total_seconds()
+            if 0 < d <= 300:
+                difs.append(d)
+    if difs:
+        difs.sort()
+        m = len(difs)
+        print(f"Ciclo medio             : {sum(difs)/m:.2f} s"
+              f"   (sobre {m:,} intervalos de resolucion plena)")
+        print(f"Ciclo min / mediana / max : "
+              f"{difs[0]:.1f} / {difs[m//2]:.1f} / {difs[-1]:.1f} s")
+    else:
+        print("Ciclo medio             : no calculable (ningun archivo con segundos)")
+
+    # --- interrupciones ---
+    if marcas_todas:
+        cortes = [(a, b, (b - a).total_seconds())
+                  for a, b in zip(marcas_todas, marcas_todas[1:])
+                  if (b - a).total_seconds() > 300]
+        print(f"Interrupciones > 5 min  : {len(cortes)}")
+        for a, b, d in cortes[:12]:
+            print(f"    {a}  ->  {b}   ({d/60:.1f} min)")
+
+    print("-" * 74)
+    print(f"Lecturas interrogadas   : {total_lecturas:,}"
+          f"   ({len(COLUMNAS_SENSOR)} variables x {total_filas:,} ciclos)")
+    print(f"Lecturas fallidas       : {total_fallos:,}")
+    print(f"TASA DE EXITO (lectura) : {100*(1-total_fallos/total_lecturas):.4f} %")
+    print(f"Ciclos con algun fallo  : {filas_con_fallo:,}")
+    print(f"TASA DE EXITO (ciclo)   : {100*(1-filas_con_fallo/total_filas):.4f} %")
+
+    print("-" * 74)
+    print("FALLOS POR ESCLAVO MODBUS")
+    print(f"{'Sensor':<30}{'Fallos':>10}{'Interrog.':>12}{'Exito':>12}{'Trans./ciclo':>14}")
+    for nombre, cols in SENSORES.items():
+        f_sensor = sum(fallos_col[c] for c in cols)
+        n_sensor = total_filas * len(cols)
+        print(f"{nombre:<30}{f_sensor:>10,}{n_sensor:>12,}"
+              f"{100*(1-f_sensor/n_sensor):>11.4f} %{len(cols):>14}")
+
+    print("-" * 74)
+    print(f"Desbordes 0x7FFF en ruido : {desbordes:,}"
+          f"   ({100*desbordes/total_filas:.3f} % de los ciclos)")
+    if dir_evaluada:
+        print(f"Direccion marcada no valida : {dir_no_valida:,}"
+              f"   ({100*dir_no_valida/dir_evaluada:.1f} % de {dir_evaluada:,} ciclos evaluados)")
+    if anomalia_bandera:
+        print(f"\n  ANOMALIA: en {anomalia_bandera:,} ciclo(s) la bandera Dir_Valida")
+        print("  trae 0 o 1 pese a que fallo la direccion o la velocidad. Eso no")
+        print("  lo puede producir el script de adquisicion; indica que esos")
+        print("  archivos fueron reescritos por otro programa.")
+    print("=" * 74)
+
+
+if __name__ == "__main__":
+    main()
